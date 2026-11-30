@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.2.5 — 2026-12-01
+
+- **第一次就能读到**。三处修正：
+  - 启动前先看这个 profile 有没有活着的登录窗口，活着就**直接复用**（同一个调试端口），不再去撞 Chrome 单实例；
+  - 每轮都重新定位页面标签，挂在 `about:blank` 上时自动改挂到 `139.com` 那个标签；
+  - 连续两轮探测为空就丢掉旧连接重挂，不再对着一个已经失效的页面反复读。
+- 真机验证（已经登录的 profile，第一轮）：`candidates: 5`、观测到 `Authorization: Basic pc:…`、`verify → {"ok":true,"userId":"1098911393222040269","version":"v1"}`。
+- 测试 136 → 139 条（新增调试端口解析、标签页选择、重挂判定）。
+
 ## 0.2.4 — 2026-12-01
 
 - **直接读页面自己发请求时带的 `Authorization`**：登录成功后，站点每次调接口都会带 `Authorization: Basic …`。插件在 CDP 的 `Network.requestWillBeSent` 与 `requestWillBeSentExtraInfo` 里抓这条头，作为**首选凭据**。不再依赖「令牌存在 Vuex 还是 localStorage」「手机号是否打码」——只要页面在发请求，就能拿到服务端认可的那条值。

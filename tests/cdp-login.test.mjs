@@ -11,7 +11,10 @@ import {
   launchArgs,
   launchEnvironment,
   loginProxyServer,
+  parseDevToolsActivePort,
   pickDesktopSession,
+  pickLoginPageTarget,
+  shouldReplacePageTarget,
   startLoginWindow,
 } from "../src/cdp-login.mjs"
 
@@ -194,4 +197,29 @@ test("资源失败诊断：能从 URL 取出主机名", () => {
 test("页面探测：真实站点的空登录态不出候选", () => {
   const emptyLoginProbe = JSON.stringify({ auth: { token: "", authToken: "", accountPhone: "", account: "" }, ls: [["randomID", "x"]], ss: [] })
   assert.deepEqual(credentialCandidatesFromPageProbe(emptyLoginProbe), [])
+})
+
+test("调试端口文件：端口行加 ws 路径才认，残缺就当没有", () => {
+  assert.deepEqual(parseDevToolsActivePort("51234\n/devtools/browser/abc-def\n"), { debugPort: 51234, websocketPath: "/devtools/browser/abc-def" })
+  assert.equal(parseDevToolsActivePort(""), null)
+  assert.equal(parseDevToolsActivePort("51234\n"), null)
+  assert.equal(parseDevToolsActivePort("abc\n/devtools/browser/x\n"), null)
+})
+
+test("标签页选择：优先 139 页面，别把 about:blank 当登录页", () => {
+  const targetList = [
+    { id: "1", type: "page", url: "about:blank" },
+    { id: "2", type: "page", url: "https://yun.139.com/w/#/" },
+    { id: "3", type: "service_worker", url: "https://yun.139.com/sw.js" },
+  ]
+  assert.equal(pickLoginPageTarget(targetList)?.id, "2")
+  assert.equal(pickLoginPageTarget([{ id: "1", type: "page", url: "about:blank" }]), null)
+})
+
+test("标签页选择：挂在 about:blank 上，等登录页出现就要重挂", () => {
+  const targetList = [{ id: "2", type: "page", url: "https://yun.139.com/w/#/" }]
+  assert.equal(shouldReplacePageTarget("about:blank", targetList), true)
+  assert.equal(shouldReplacePageTarget("", targetList), true)
+  assert.equal(shouldReplacePageTarget("https://yun.139.com/w/#/", targetList), false)
+  assert.equal(shouldReplacePageTarget("about:blank", []), false, "页面还没起来时先别重挂")
 })

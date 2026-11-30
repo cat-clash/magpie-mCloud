@@ -313,19 +313,58 @@ function connect(url, onEvent) {
   })
 }
 
+export function parseDevToolsActivePort(portFileText) {
+  const [portLine = "", websocketPathLine = ""] = String(portFileText || "").split(/\r?\n/)
+  const debugPort = Number(portLine)
+  const websocketPath = websocketPathLine.trim()
+  if (!Number.isInteger(debugPort) || debugPort <= 0 || !websocketPath) return null
+  return { debugPort, websocketPath }
+}
+
+export function pickLoginPageTarget(targetList) {
+  const pageTargets = (targetList || []).filter((targetEntry) => targetEntry.type === "page")
+  const loginPageTarget = pageTargets.find((targetEntry) => /139\.com/.test(targetEntry.url || ""))
+  return loginPageTarget || null
+}
+
+export function shouldReplacePageTarget(attachedUrl, targetList) {
+  const loginPageTarget = pickLoginPageTarget(targetList)
+  if (!loginPageTarget) return false
+  if (!attachedUrl) return true
+  return !/139\.com/.test(attachedUrl)
+}
+
 async function readDevToolsEndpoint(profile, hasBrowserExited) {
   const activePortPath = path.join(profile, "DevToolsActivePort")
   const deadline = Date.now() + 20000
   for (;;) {
     if (hasBrowserExited()) throw new Error("登录窗口没起来：浏览器进程已退出")
     try {
-      const [portLine = "", websocketPathLine = ""] = fileSystem.readFileSync(activePortPath, "utf8").split(/\r?\n/)
-      const debugPort = Number(portLine)
-      const websocketPath = websocketPathLine.trim()
-      if (Number.isInteger(debugPort) && debugPort > 0 && websocketPath) return { debugPort, websocketPath }
+      const endpoint = parseDevToolsActivePort(fileSystem.readFileSync(activePortPath, "utf8"))
+      if (endpoint) return endpoint
     } catch {}
     if (Date.now() > deadline) throw new Error("浏览器调试端口没起来（可能被安全软件拦了）")
     await sleep(250)
+  }
+}
+
+async function liveEndpointOf(profile) {
+  try {
+    const endpoint = parseDevToolsActivePort(fileSystem.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8"))
+    if (!endpoint) return null
+    const versionResponse = await fetch(`http://127.0.0.1:${endpoint.debugPort}/json/version`, { signal: AbortSignal.timeout(1500) })
+    return versionResponse.ok ? endpoint : null
+  } catch {
+    return null
+  }
+}
+
+async function listPageTargets(port) {
+  try {
+    const targetListResponse = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })
+    return await targetListResponse.json()
+  } catch {
+    return []
   }
 }
 
@@ -417,9 +456,12 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
   const resolvedProxyServer = proxyServer === undefined ? loginProxyServer(env) : proxyServer
   const profile = profilePath || loginProfilePath({ env })
   const keepProfile = String(env.MCLOUD_LOGIN_PROFILE || "").trim() !== "fresh"
-  try {
-    fileSystem.rmSync(path.join(profile, "DevToolsActivePort"), { force: true })
-  } catch {}
+  const existingEndpoint = await liveEndpointOf(profile)
+  if (!existingEndpoint) {
+    try {
+      fileSystem.rmSync(path.join(profile, "DevToolsActivePort"), { force: true })
+    } catch {}
+  }
   let spawnFunction
   try {
     spawnFunction = await getSpawnFunction()
@@ -427,30 +469,32 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
     if (!keepProfile) fileSystem.rmSync(profile, { recursive: true, force: true })
     throw new Error("当前运行环境不提供子进程能力，无法启动登录窗口。请检查系统设置后重试")
   }
-  let browserProcess
-  try {
-    browserProcess = spawnFunction(browserExecutable, launchArgs({ port: 0, profile, url, proxyServer: resolvedProxyServer }), {
-      stdio: "ignore",
-      windowsHide: false,
-      env: launchEnvironment(env, readDesktopSessionEnvironment()),
-    })
-  } catch (spawnError) {
-    if (!keepProfile) fileSystem.rmSync(profile, { recursive: true, force: true })
-    throw spawnError
+  let browserProcess = null
+  if (!existingEndpoint) {
+    try {
+      browserProcess = spawnFunction(browserExecutable, launchArgs({ port: 0, profile, url, proxyServer: resolvedProxyServer }), {
+        stdio: "ignore",
+        windowsHide: false,
+        env: launchEnvironment(env, readDesktopSessionEnvironment()),
+      })
+    } catch (spawnError) {
+      if (!keepProfile) fileSystem.rmSync(profile, { recursive: true, force: true })
+      throw spawnError
+    }
   }
   let browserExited = false
-  browserProcess.on("exit", () => {
+  browserProcess?.on("exit", () => {
     browserExited = true
   })
-  browserProcess.on("error", () => {
+  browserProcess?.on("error", () => {
     browserExited = true
   })
 
   const stopWindow = () => {
     try {
-      if (process.platform === "win32" && browserProcess.pid) {
+      if (process.platform === "win32" && browserProcess?.pid) {
         spawnFunction("taskkill", ["/PID", String(browserProcess.pid), "/T", "/F"], { stdio: "ignore" })
-      } else {
+      } else if (browserProcess) {
         browserProcess.kill("SIGKILL")
       }
     } catch {}
@@ -465,7 +509,7 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
   let debugPort
   let browserLevelClient
   try {
-    const debuggerEndpoint = await readDevToolsEndpoint(profile, () => browserExited)
+    const debuggerEndpoint = existingEndpoint || (await readDevToolsEndpoint(profile, () => browserExited))
     debugPort = debuggerEndpoint.debugPort
     browserLevelClient = await connect(`ws://127.0.0.1:${debugPort}${debuggerEndpoint.websocketPath}`)
   } catch (startupError) {
@@ -478,6 +522,7 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
   const recentRequests = []
   let observedCredential = null
   let pageLevelClient = null
+  let attachedTargetId = ""
   const recordPageEvent = (message) => {
     if (message.method === "Network.requestWillBeSent") {
       const requestUrl = message.params.request?.url || ""
@@ -498,18 +543,34 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
   }
 
   const ensurePageClient = async () => {
-    if (pageLevelClient) return pageLevelClient
-    const pageTargetInfo = await pageTarget(debugPort)
-    if (!pageTargetInfo?.webSocketDebuggerUrl) return null
+    const targetList = await listPageTargets(debugPort)
+    if (pageLevelClient) {
+      const attachedTarget = (targetList || []).find((targetEntry) => targetEntry.id === attachedTargetId)
+      if (!shouldReplacePageTarget(attachedTarget?.url || "", targetList)) return pageLevelClient
+      pageLevelClient.close()
+      pageLevelClient = null
+      attachedTargetId = ""
+    }
+    const loginTarget = pickLoginPageTarget(targetList)
+    if (!loginTarget?.webSocketDebuggerUrl) return null
     try {
-      const nextPageClient = await connect(pageTargetInfo.webSocketDebuggerUrl, recordPageEvent)
+      const nextPageClient = await connect(loginTarget.webSocketDebuggerUrl, recordPageEvent)
       await nextPageClient.call("Runtime.enable")
       await nextPageClient.call("Network.enable")
       pageLevelClient = nextPageClient
+      attachedTargetId = loginTarget.id
       return pageLevelClient
     } catch {
       return null
     }
+  }
+
+  const dropPageClient = () => {
+    try {
+      pageLevelClient?.close()
+    } catch {}
+    pageLevelClient = null
+    attachedTargetId = ""
   }
 
   const evaluateOnPage = async (expression) => {
@@ -629,9 +690,19 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
       let lastMaskedPhone = ""
       let lastDirectCandidate = null
       let progressRound = 0
+      let emptyProbeRounds = 0
       for (;;) {
         progressRound += 1
         const pageState = await readPageState()
+        if (!pageState) {
+          emptyProbeRounds += 1
+          if (emptyProbeRounds >= 2) {
+            dropPageClient()
+            emptyProbeRounds = 0
+          }
+        } else {
+          emptyProbeRounds = 0
+        }
         const candidates = allCredentialCandidates(pageState)
         if (observedCredential) {
           const observedCandidate = { ...observedCredential, key: observedCredential.authorization, kind: "observed" }
