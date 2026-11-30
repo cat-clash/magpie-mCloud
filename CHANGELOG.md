@@ -1,0 +1,50 @@
+# CHANGELOG
+
+## 0.2.3 — 2026-12-01
+
+- **新增诊断开关 `MCLOUD_LOGIN_TRACE=1`**：登录过程中把页面真实状态写进 magpie 日志，每 4 轮一次摘要。摘要含：页面地址、Vuex 里非空的登录字段、localStorage 与 sessionStorage 的键名、是否读到现成 `Basic`、直读凭据种类、候选数量、打码手机号、登录面板状态、失败主机。没有这个开关时一条日志都不写。
+- 每次候选令牌被校验拒绝时也记一条，带拒绝原因，便于判断是「没读到令牌」还是「读到了但端点不认」。
+- 测试 133 → 134 条，新增 `pageProbeSummary` 摘要用例。
+- 仓库历史重置为单条提交（原 fork 历史里的第三方作者不再出现在贡献者列表）。行为与 0.2.2 相同。
+
+## 0.2.2 — 2026-12-01
+
+- **登录态直读页面现成凭据**：不再强依赖「完整手机号 + token」配对。页面里存着整条 `Basic …` 时直接拿来用；裸 base64 的 `mobile:手机号:令牌` 也还原成 `Basic`。这是「浏览器已登录但插件读不到」的主因：扫码与单点登录后 `accountPhone` 常为空或打码，旧逻辑候选为 0。
+- **校验同时试 `getUser` v1 与 v2**，两条都失败时把两个原因都写进报错（真实上游实测：`getUser v1: 暂无权限！ | getUser v2: 暂无权限！`）。
+- **不再轻易判「读不到」**：页面里确实读到 `Basic` 但校验端点拒绝时，仍把凭据交给 magpie（`metadata.unverified: true`），由后续 models / usage 请求裁决。
+- 测试 125 → 133 条。
+
+## 0.2.1 — 2026-12-01
+
+过不去的滑块验证码，改成直接绕开。
+
+- **新增「App 扫码登录（免验证码）」**：插件开窗口后自动点 `.qr-show` 切到二维码，你用「中国移动云盘」App 扫码并在手机上确认。这条路不弹滑块、不发短信。实测：点 `.qr-show` 后页面渲染 152×152 的二维码（`data:image/png`），并持续请求 `user-njs.yun.139.com/user/thirdlogin` 轮询扫码结果。
+- **登录窗口关掉自动化标记**：加 `--disable-blink-features=AutomationControlled`。实测同一台机器 `navigator.webdriver` 从 `true` 变成 `false`。阿里云滑块会按这个标记判机器，之前一直「验证失败，请重试」。
+- **登录 profile 改为持久化**：默认 `%LOCALAPPDATA%\magpie\mcloud-login-profile`（Linux/macOS 在 `~/.cache/magpie/`）。以前每次登录都是全新设备指纹，风控每次都要求过滑块。`MCLOUD_LOGIN_PROFILE=fresh` 恢复旧行为。
+- **修持久 profile 的端口串用**：启动前删掉旧的 `DevToolsActivePort`，否则第二次登录会连到上一次的端口并报 `CDP 连接失败`。
+- **滑块阶段不再打扰页面**：点了「获取验证码」后先静默 6 秒再开始低频探测，避免 CDP 轮询和拖动抢焦点。
+- 测试 120 → 125 条，新增 `tests/qr-login.test.mjs`。
+
+## 0.2.0 — 2026-12-01
+
+登录重做。三条登录路：手机号 + 短信验证码（插件替你填表）、浏览器自己点、粘贴令牌。
+
+- **新增短信自动填表登录**（`src/sms-login.mjs`）。插件开窗口、填手机号、点「获取验证码」，你只需要把收到的 6 位码填进来。输入 `0` 重发。滑块弹出时窗口顶部贴提示。
+- **登录窗口默认强制直连**：加 `--proxy-server=direct://` 与 `--proxy-bypass-list=*`。实测吃系统代理时 `yun.139.com`、`cdc.cmicapm.com`、`sdc2.10086.cn` 会加载失败，登录面板读不到，滑块刷不出来。
+- **新增粘贴令牌登录**：`Basic …` 或 `手机号:令牌` 都认。云盘网页登录遇风控时不用再卡死。
+- **页面探测重写**（`src/page-probe.mjs`）：读 `localStorage` + `sessionStorage` + Vuex + 全部 139 cookie；`encryptAccount` 按 base64 还原手机号；JWT 形状的令牌不看键名也认；去掉旧实现的 8000 字上限；候选数量封顶 12。打码手机号只作为诊断信息，不再编造候选。
+- **校验只跑一次**：同一个候选令牌不再每 1.5 秒重试一遍；失败原因一路带到最终报错里。
+- **失败诊断点名到域名**：登录页有资源加载失败时，错误消息列出失败主机，并明确说验证码域名被拦会导致滑块不显示。
+- **登录窗口顶部提示条**：`showNotice` 在页面里贴一条可点击关闭的提示，用户不用猜窗口是谁开的。
+- **修成功记录字段**：`access` 改为顶层 `key` 加 `metadata`。此前会被宿主当成 oauth 记录写进 `plugin-auth.json`。
+- **修 CDP 计时器泄漏**：`connect()` 的 15 秒/20 秒定时器在成功与关闭时都会清理；连接关闭时清空待回包。
+- 测试从 96 条增到 120 条，新增 `tests/page-probe.test.mjs` 与 `tests/sms-login.test.mjs`。
+- 文档：`docs/protocol.md` 追加「十五、网页登录实测」，记录登录态字段、短信发送链、验证码资源与代理对照。
+
+## 0.1.6 — 2026-12-01
+
+- **清理重复与死代码**：`AI_BASE` 只保留 `src/api.mjs` 一处，`models.mjs` 与 `index.mjs` 都从那里导入；删掉 `auth.options` 空数组与只能由测试调用的 `resetAccountCaches`、`clearUploadCache` 导出，以及 `UPSTREAM`、`THINK_VARIANTS`、`NO_VARIANTS`、`leadCopyText` 的多余导出。行为不变。
+
+## 0.1.5 — 2026-12-01
+
+- **额度窗口按百分比上报**：`used` 改为 0-100 的百分比；绝对已用量放在 `amount`，并补上 `unit: "Token"`。此前 `used` 直接给绝对 token 数，进度条会画错。

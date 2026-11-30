@@ -1,0 +1,615 @@
+import {
+  accountModels,
+  ensureModel,
+  ensureUserId,
+  modelSwitchNeeded,
+  resolveModelType,
+  runAccountExclusive,
+} from "./src/account.mjs"
+import { AI_BASE, fetchUserId, verifyAuthorization } from "./src/api.mjs"
+import { LOGIN_PAGE, findBrowser, startLoginWindow } from "./src/cdp-login.mjs"
+import { estimateTokens, runTurn } from "./src/chat.mjs"
+import { accountLabel, isExpired, maskPhone, normalizeCredential } from "./src/credential.mjs"
+import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
+import { ICON } from "./src/icon.mjs"
+import { PROVIDER, PROVIDER_NAME, fallbackModels, fromAccountConfig } from "./src/models.mjs"
+import { createQrLoginMethod } from "./src/qr-login.mjs"
+import { createSmsLoginMethod } from "./src/sms-login.mjs"
+import { formatTokens, readTokenBenefit } from "./src/usage.mjs"
+import { ATTACH, dataUrlToBuffer, imageUrlOf, uploadName, uploadToCloud } from "./src/upload.mjs"
+
+const PROVIDER_SDK = "@ai-sdk/openai-compatible"
+
+const BROWSER_MISSING_TEXT = "本机没有可用的 Chrome 或 Edge，登录窗口开不了。请先安装 Chrome 或 Edge，再重试。"
+
+function browserWindowUnavailable(instructionsText = BROWSER_MISSING_TEXT) {
+  return {
+    url: "",
+    opened: true,
+    method: "auto",
+    instructions: instructionsText,
+    async callback() {
+      return { type: "failed", error: instructionsText }
+    },
+  }
+}
+
+const BROWSER_DISABLED_TEXT = "浏览器登录被环境变量 MCLOUD_DISABLE_CDP 关掉了。删掉这个环境变量再试。"
+
+const MAX_ATTACHMENTS = 8
+
+const DEFAULT_MAX_CONCURRENCY = 4
+const HIGHEST_MAX_CONCURRENCY = 8
+
+function maximumConcurrency() {
+  const configuredValue = Number(process.env.MCLOUD_MAX_CONCURRENCY)
+  if (Number.isFinite(configuredValue) && configuredValue >= 1 && configuredValue <= HIGHEST_MAX_CONCURRENCY) {
+    return Math.floor(configuredValue)
+  }
+  return DEFAULT_MAX_CONCURRENCY
+}
+
+async function collectAttachment({ authorization, messages, signal }) {
+  const lastUser = [...(messages || [])].reverse().find((messageEntry) => messageEntry?.role === "user")
+  if (!lastUser || !Array.isArray(lastUser.content)) return null
+
+  const fileList = []
+  const attachmentTypes = new Set()
+
+  const addFileEntry = (fileId, fileName) => {
+    if (fileList.length >= MAX_ATTACHMENTS) return
+    if (fileList.some((existingFile) => existingFile.fileId === fileId)) return
+    fileList.push({ fileId, name: fileName })
+  }
+
+  for (const contentPart of lastUser.content) {
+    if (fileList.length >= MAX_ATTACHMENTS) break
+    if (contentPart?.type === "image_url" || contentPart?.type === "image") {
+      const imageFile = dataUrlToBuffer(imageUrlOf(contentPart))
+      if (!imageFile) continue
+      const uploadedImage = await uploadToCloud({
+        authorization,
+        buffer: imageFile.buffer,
+        mime: imageFile.mime,
+        signal,
+      })
+      addFileEntry(uploadedImage.fileId, uploadedImage.name)
+      attachmentTypes.add(ATTACH.image)
+      continue
+    }
+    if (contentPart?.type === "file" || contentPart?.type === "input_file") {
+      const documentName = contentPart.filename || contentPart.file?.filename || contentPart.name || "file"
+      const documentFile = dataUrlToBuffer(
+        contentPart.file?.file_data || contentPart.file_data || contentPart.data || contentPart.file?.data,
+      )
+      if (!documentFile) continue
+      const uploadedDocument = await uploadToCloud({
+        authorization,
+        buffer: documentFile.buffer,
+        name: uploadName(documentFile.buffer, documentName),
+        mime: documentFile.mime,
+        signal,
+      })
+      addFileEntry(uploadedDocument.fileId, uploadedDocument.name)
+      attachmentTypes.add(ATTACH.document)
+    }
+  }
+
+  if (!fileList.length) return null
+  return { attachmentTypeList: [...attachmentTypes], fileList }
+}
+
+function readRawCredential(auth) {
+  if (!auth) return ""
+  if (typeof auth === "string") return auth
+  for (const field of ["key", "access", "refresh"]) if (typeof auth[field] === "string" && auth[field]) return auth[field]
+  return ""
+}
+
+function credentialOf(auth) {
+  const rawToken = readRawCredential(auth)
+  if (!rawToken) {
+    return {
+      ok: false,
+      response: signInRequired(
+        "还没有登录：给「移动云盘灵犀」添加账号，用浏览器登录一次",
+      ),
+    }
+  }
+  const normalizedCredential = normalizeCredential(rawToken)
+  if (!normalizedCredential.ok) return { ok: false, response: signInRequired(normalizedCredential.message) }
+  if (isExpired(normalizedCredential.credential)) {
+    return {
+      ok: false,
+      response: jsonError(
+        401,
+        `令牌已在 ${normalizedCredential.credential.expiresAt} 过期：重新登录云盘、粘一条新的 Basic 令牌即可（不用重启）`,
+        CODES.sessionExpired,
+        "authentication_error",
+      ),
+    }
+  }
+  return { ok: true, credential: normalizedCredential.credential }
+}
+
+async function verifyCredential(authorization) {
+  const verification = await verifyAuthorization({ authorization })
+  if (verification.ok) return { ok: true, userId: verification.userId }
+  return { ok: false, reason: verification.reason || "令牌没通过校验" }
+}
+
+function successFrom(loginResult) {
+  const maskedAccount = maskPhone(loginResult.account) || String(loginResult.account || "") || "云盘账号"
+  return {
+    type: "success",
+    key: loginResult.authorization,
+    accountId: maskedAccount,
+    ...(loginResult.userId ? { uid: loginResult.userId } : {}),
+    ...(loginResult.expiresAt ? { expires: loginResult.expiresAt } : {}),
+    metadata: { kind: "mcloud-basic", phone: maskedAccount, ...(loginResult.unverified ? { unverified: true } : {}) },
+  }
+}
+
+function pastedTokenSuccess(pastedText, userId) {
+  const normalizedCredential = normalizeCredential(pastedText)
+  const loginResult = {
+    account: normalizedCredential.credential.account,
+    userId,
+    expiresAt: normalizedCredential.credential.expiresAt,
+  }
+  loginResult.authorization = normalizedCredential.credential.authorization
+  return successFrom(loginResult)
+}
+
+async function modelSupportsThinking({ authorization, modelType, signal }) {
+  if (!modelType) return true
+  const catalog = await accountModels({ authorization, signal }).catch(() => [])
+  const matchingModel = catalog.find((modelEntry) => modelEntry.code === modelType)
+  return matchingModel ? matchingModel.thinking !== false : true
+}
+
+function usageOf(turnResult) {
+  const promptTokens = estimateTokens(turnResult.promptText)
+  const completionTokens = estimateTokens(turnResult.text) + estimateTokens(turnResult.reasoning)
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  }
+}
+
+function turnErrorResponse(turnResult) {
+  return errorResponse({ message: turnResult.error, code: turnResult.code, status: 502 })
+}
+
+function attachmentFailure(attachmentError) {
+  return jsonError(
+    502,
+    `附件上传失败：${String(attachmentError?.message || attachmentError)}。文件没有送到云盘；去掉附件重发，或稍后再试。`,
+    CODES.upstreamError,
+  )
+}
+
+export const LingxiPlugin = async () => {
+  return {
+    async config(providerConfig) {
+      providerConfig.provider ??= {}
+      providerConfig.provider[PROVIDER] ??= {
+        name: PROVIDER_NAME,
+        npm: PROVIDER_SDK,
+        api: AI_BASE,
+        models: fallbackModels(),
+      }
+    },
+
+    auth: {
+      provider: PROVIDER,
+      icon: ICON,
+      maxConcurrency: maximumConcurrency(),
+
+      methods: [
+        createQrLoginMethod({ verifyCredential }),
+        createSmsLoginMethod({ verifyCredential }),
+        {
+          type: "oauth",
+          label: "浏览器登录（自己点）",
+          async authorize() {
+            if (process.env.MCLOUD_DISABLE_CDP === "1") return browserWindowUnavailable(BROWSER_DISABLED_TEXT)
+            if (!findBrowser(process.env)) return browserWindowUnavailable()
+            let loginSession
+            try {
+              loginSession = await startLoginWindow({ url: LOGIN_PAGE })
+            } catch (launchError) {
+              const launchMessage = String(launchError?.message || launchError)
+              return {
+                url: "",
+                opened: true,
+                method: "auto",
+                instructions: `登录窗口没打开。${launchMessage}`,
+                async callback() {
+                  return { type: "failed", error: `登录窗口没打开。${launchMessage}` }
+                },
+              }
+            }
+
+            await loginSession
+              .showNotice("这是插件开的临时登录窗口：登录完成后回到 magpie 点「继续」，插件会自动取令牌并关掉本窗口。")
+              .catch(() => null)
+
+            return {
+              url: "",
+              opened: true,
+              method: "auto",
+              instructions:
+                "已经打开一个专门的登录窗口：在里面用短信、扫码或密码登录云盘（滑块验证码要拖一下），" +
+                "登录成功后回到这里点「继续」。这个窗口是临时的，取完令牌会自动关掉。",
+              async callback() {
+                try {
+                  const captured = await loginSession.waitForCredential({ verify: verifyCredential })
+                  if (captured.ok) {
+                    return successFrom({
+                      authorization: captured.authorization,
+                      account: captured.account,
+                      userId: captured.userId,
+                      unverified: captured.unverified,
+                      expiresAt: normalizeCredential(captured.authorization).credential?.expiresAt || null,
+                    })
+                  }
+                  return { type: "failed", error: `${captured.reason}。请重新点登录。` }
+                } finally {
+                  loginSession.stop()
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "api",
+          label: "粘贴令牌",
+          placeholder: "Basic 令牌，或 mobile:手机号:令牌",
+          prompts: [
+            {
+              type: "password",
+              key: "token",
+              message: "云盘令牌（Basic … 或 手机号:令牌）",
+              placeholder: "Basic bW9iaWxlOjEzODAwMTM4MDAwOnRva2Vu",
+              validate: (value) => (normalizeCredential(value).ok ? undefined : "认不出这是令牌：需要整条 Basic … 或 手机号:令牌"),
+            },
+          ],
+          async authorize(inputs) {
+            const pastedText = String(inputs?.token || "")
+            const normalizedCredential = normalizeCredential(pastedText)
+            if (!normalizedCredential.ok) return { type: "failed", error: normalizedCredential.message }
+            try {
+              const userId = await fetchUserId({ authorization: normalizedCredential.credential.authorization })
+              return pastedTokenSuccess(pastedText, userId)
+            } catch (verifyError) {
+              return {
+                type: "failed",
+                error: `这条令牌没通过云盘校验：${String(verifyError?.message || verifyError)}`,
+              }
+            }
+          },
+        },
+      ],
+
+      async loader(getAuth) {
+        return {
+          baseURL: `${AI_BASE}/v1`,
+          apiKey: "",
+          async fetch(reqInput, init) {
+            const url =
+              typeof reqInput === "string"
+                ? reqInput
+                : reqInput instanceof URL
+                  ? reqInput.toString()
+                  : (reqInput?.url ?? "")
+            const pathname = (() => {
+              try {
+                return new URL(url, AI_BASE).pathname
+              } catch {
+                return ""
+              }
+            })()
+
+            const credentialState = credentialOf(await getAuth())
+            if (!credentialState.ok) return credentialState.response
+            const credential = credentialState.credential
+
+            if (/\/models$/.test(pathname)) {
+              try {
+                const models = await accountModels({ authorization: credential.authorization })
+                return Response.json({
+                  object: "list",
+                  data: models.map((accountModel) => ({
+                    id: accountModel.code,
+                    object: "model",
+                    owned_by: PROVIDER_NAME,
+                  })),
+                })
+              } catch (errorObject) {
+                return errorResponse(errorObject)
+              }
+            }
+
+            if (!/\/chat\/completions$/.test(pathname)) return notImplemented(pathname || url)
+
+            let bodyText = init?.body
+            if (bodyText == null && reqInput instanceof Request) bodyText = await reqInput.text()
+            if (bodyText instanceof Uint8Array) bodyText = new TextDecoder().decode(bodyText)
+            if (typeof bodyText !== "string" || !bodyText.trim()) {
+              return jsonError(400, "请求体为空或不是 JSON 字符串", CODES.invalidRequest)
+            }
+            let parsedBody
+            try {
+              parsedBody = JSON.parse(bodyText)
+            } catch {
+              return jsonError(400, "请求体不是合法 JSON", CODES.invalidRequest)
+            }
+
+            const wantsStream = parsedBody.stream !== false
+            const modelId = String(parsedBody.model ?? "")
+            const tools = Array.isArray(parsedBody.tools) ? parsedBody.tools : []
+
+            const abortController = new AbortController()
+            const outerSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined)
+            if (outerSignal) {
+              if (outerSignal.aborted) abortController.abort()
+              else outerSignal.addEventListener("abort", () => abortController.abort(), { once: true })
+            }
+
+            let userId
+            let resolvedModelType = ""
+            try {
+              userId = await ensureUserId({ authorization: credential.authorization, signal: abortController.signal })
+              if (modelId) {
+                resolvedModelType = await resolveModelType({
+                  authorization: credential.authorization,
+                  modelId,
+                  signal: abortController.signal,
+                }).catch(() => "")
+              }
+            } catch (errorObject) {
+              return errorResponse(errorObject)
+            }
+
+            let attachment = null
+            try {
+              attachment = await collectAttachment({
+                authorization: credential.authorization,
+                messages: parsedBody.messages || [],
+                signal: abortController.signal,
+              })
+            } catch (attachmentError) {
+              return attachmentFailure(attachmentError)
+            }
+
+            const executeTurn = async (hooks) => {
+              if (resolvedModelType) {
+                await ensureModel({
+                  authorization: credential.authorization,
+                  modelType: resolvedModelType,
+                  signal: abortController.signal,
+                })
+              }
+              return runTurn({
+                authorization: credential.authorization,
+                userId,
+                messages: parsedBody.messages || [],
+                tools,
+                attachment,
+                system: (parsedBody.messages || [])
+                  .filter((messageEntry) => messageEntry?.role === "system")
+                  .map((messageEntry) => String(messageEntry.content ?? ""))
+                  .join("\n\n"),
+                thinking: await modelSupportsThinking({
+                  authorization: credential.authorization,
+                  modelType: resolvedModelType,
+                  signal: abortController.signal,
+                }),
+                webSearch: true,
+                signal: abortController.signal,
+                ...hooks,
+              })
+            }
+
+            const callTurn = (hooks) =>
+              modelSwitchNeeded({ authorization: credential.authorization, modelType: resolvedModelType })
+                ? runAccountExclusive(credential.authorization, () => executeTurn(hooks))
+                : executeTurn(hooks)
+
+            if (!wantsStream) {
+              try {
+                const turnResult = await callTurn({})
+                if (turnResult.error) return turnErrorResponse(turnResult)
+                if (turnResult.card && !turnResult.text) {
+                  return jsonError(
+                    502,
+                    "上游把这句话当成了功能请求，返回了推荐卡片（没有真正回答）。换个说法再试一次。",
+                    CODES.upstreamError,
+                  )
+                }
+                return Response.json({
+                  id: `chatcmpl-${crypto.randomUUID()}`,
+                  object: "chat.completion",
+                  created: Math.floor(Date.now() / 1000),
+                  model: modelId || turnResult.model,
+                  choices: [
+                    {
+                      index: 0,
+                      message: {
+                        role: "assistant",
+                        content: turnResult.text || (turnResult.toolCalls.length ? null : ""),
+                        ...(turnResult.reasoning ? { reasoning_content: turnResult.reasoning } : {}),
+                        ...(turnResult.toolCalls.length
+                          ? {
+                              tool_calls: turnResult.toolCalls.map((toolCall) => ({
+                                id: toolCall.id,
+                                type: "function",
+                                function: { name: toolCall.name, arguments: toolCall.arguments },
+                              })),
+                            }
+                          : {}),
+                      },
+                      finish_reason: turnResult.toolCalls.length ? "tool_calls" : "stop",
+                    },
+                  ],
+                  usage: usageOf(turnResult),
+                })
+              } catch (errorObject) {
+                return errorResponse(errorObject)
+              }
+            }
+
+            const messageId = `chatcmpl-${crypto.randomUUID()}`
+            const created = Math.floor(Date.now() / 1000)
+            const textEncoder = new TextEncoder()
+            let closed = false
+            const stream = new ReadableStream({
+              async start(streamController) {
+                const writeText = (textChunk) => {
+                  if (closed) return
+                  try {
+                    streamController.enqueue(textEncoder.encode(textChunk))
+                  } catch {
+                    closed = true
+                  }
+                }
+                const send = (frameObject) => writeText(`data: ${JSON.stringify(frameObject)}\n\n`)
+                const chunk = (deltaObject, finishReason = null) =>
+                  send({
+                    id: messageId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: modelId,
+                    choices: [{ index: 0, delta: deltaObject, finish_reason: finishReason }],
+                  })
+
+                try {
+                  chunk({ role: "assistant", content: "" })
+                  const turnResult = await callTurn({
+                    onDelta: (textDelta) => chunk({ content: textDelta }),
+                    onReasoning: (reasoningDelta) => chunk({ reasoning_content: reasoningDelta }),
+                  })
+                  if (turnResult.error) {
+                    const errorPayload = await turnErrorResponse(turnResult).json().catch(() => ({
+                      error: { message: turnResult.error },
+                    }))
+                    send(errorPayload)
+                  } else {
+                    turnResult.toolCalls.forEach((toolCall, toolIndex) =>
+                      chunk({
+                        tool_calls: [
+                          {
+                            index: toolIndex,
+                            id: toolCall.id,
+                            type: "function",
+                            function: { name: toolCall.name, arguments: toolCall.arguments },
+                          },
+                        ],
+                      }),
+                    )
+                    chunk({}, turnResult.toolCalls.length ? "tool_calls" : "stop")
+                  }
+                  send({
+                    id: messageId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: modelId,
+                    choices: [],
+                    usage: usageOf(turnResult),
+                  })
+                  writeText("data: [DONE]\n\n")
+                } catch (errorObject) {
+                  const mappedResponse = errorResponse(errorObject)
+                  const errorPayload = await mappedResponse.json().catch(() => ({
+                    error: { message: String(errorObject?.message || errorObject) },
+                  }))
+                  send(errorPayload)
+                  writeText("data: [DONE]\n\n")
+                } finally {
+                  closed = true
+                  try {
+                    streamController.close()
+                  } catch {}
+                }
+              },
+              cancel() {
+                closed = true
+                abortController.abort()
+              },
+            })
+            return new Response(stream, {
+              status: 200,
+              headers: {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                connection: "keep-alive",
+              },
+            })
+          },
+        }
+      },
+
+      async usage(getAuth) {
+        const credentialState = credentialOf(await getAuth())
+        if (!credentialState.ok) {
+          const failureText = await credentialState.response.text().catch(() => "")
+          let failureMessage = ""
+          try {
+            failureMessage = JSON.parse(failureText)?.error?.message || ""
+          } catch {}
+          return { error: failureMessage || "灵犀令牌不可用，请重新登录", signIn: "expired" }
+        }
+        const activeCredential = credentialState.credential
+        const expired = isExpired(activeCredential)
+        const until = activeCredential.expiresAt || undefined
+
+        let tokenWindow = null
+        try {
+          const userId = await ensureUserId({ authorization: activeCredential.authorization })
+          const tokenBenefit = await readTokenBenefit({ authorization: activeCredential.authorization, userId })
+          if (tokenBenefit.granted > 0) {
+            const usedPercent = Math.round((tokenBenefit.used / tokenBenefit.granted) * 10000) / 100
+            tokenWindow = {
+              name: "Token",
+              used: usedPercent,
+              amount: tokenBenefit.used,
+              limit: tokenBenefit.granted,
+              unit: "Token",
+              display: `剩余 ${formatTokens(tokenBenefit.balance)}`,
+            }
+          }
+        } catch {}
+
+        return {
+          plan: PROVIDER_NAME,
+          user: accountLabel(activeCredential) || undefined,
+          until,
+          renew: "off",
+          signIn: expired ? "expired" : "kept",
+          windows: tokenWindow ? [tokenWindow] : [],
+        }
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+
+      async models(_provider, { auth } = {}) {
+        const credentialState = credentialOf(auth)
+        if (!credentialState.ok) return fallbackModels()
+        if (isExpired(credentialState.credential)) {
+          throw Object.assign(new Error("灵犀令牌已过期：重新登录云盘，粘一条新的 Basic 令牌"), { signIn: "expired" })
+        }
+        try {
+          const models = await accountModels({ authorization: credentialState.credential.authorization })
+          const catalog = fromAccountConfig({ models })
+          return Object.keys(catalog).length ? catalog : fallbackModels()
+        } catch {
+          return fallbackModels()
+        }
+      },
+    },
+  }
+}

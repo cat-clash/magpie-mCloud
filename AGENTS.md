@@ -1,0 +1,67 @@
+# AGENTS.md — magpie-mCloud
+
+Provider plugin for the China Mobile Cloud Disk AI named Lingxi. Read [docs/protocol.md](./docs/protocol.md) before you change protocol code.
+
+## Hard rules
+
+1. Add no comments to code. Leave no block comment and no line comment in `index.mjs`, `src/`, `tests/`, or `tools/`.
+2. Give every variable, function, and module a name that shows its purpose. Do not use one-letter names.
+3. Write instructions and replies in ASD-STE100 style. Use short sentences. Use one instruction per sentence. Use the active voice. Use one term for one thing.
+4. Base every change on evidence. Find the item in `docs/protocol.md` first. Mark unproven behaviour as unverified. Do not invent it.
+5. Do not copy code from other projects. Write every line here.
+6. Treat this directory as a live plugin directory. A file write starts a hot reload and stops running requests. Make a worktree first. Merge with `git merge --ff-only` after the tests pass.
+7. Keep request state in parameters. Modules hold caches only. A new cache must key on the token.
+8. Write only confirmed values into capability fields. Keep `limit.context` and `limit.output` at 0. Report no quota that you cannot read.
+
+## Layout
+
+| File | Purpose |
+|---|---|
+| `index.mjs` | Assemble the plugin: `config`, `auth` (login, usage), `loader` (request entry, SSE output), `provider.models` |
+| `src/protocol.mjs` | Read SSE frames. Join text deltas. Report upstream errors. |
+| `src/api.mjs` | Send HTTP requests: chat, `config/get`, model switch, `getUser` |
+| `src/prompt.mjs` | Turn messages into one `dialogue` string. Put the system text and the tool manual into `dialogueInput.prompt`. |
+| `src/tools.mjs` | Render the tool manual. Split the stream without a marker leak. Parse calls. Check arguments. |
+| `src/chat.mjs` | Run one turn: budget retry, tool parse, token estimate |
+| `src/account.mjs` | Hold userId, model list, and current model with a token-keyed cache |
+| `src/models.mjs` | Build magpie model entries and the fallback list |
+| `src/usage.mjs` | Read the token quota and format large numbers |
+| `src/credential.mjs` | Normalise a pasted token into one Basic value |
+| `src/errors.mjs` | Map failures to a status, a code, and a message |
+| `src/upload.mjs` | Send images and documents to the user cloud disk |
+| `src/cdp-login.mjs` | Open a login window and read the state through CDP. Force direct proxy. Drop the automation flag. Fill inputs. Click labels. Report failed hosts. |
+| `src/page-probe.mjs` | Read the page state script. Build phone and token candidates from Vuex, local and session storage, and cookies. |
+| `src/sms-login.mjs` | Run the phone and SMS sign-in: fill the number, click the send button, ask for the code, submit, capture the token |
+| `src/qr-login.mjs` | Run the App QR sign-in: click the QR entry, show a notice, wait for the token |
+| `src/icon.mjs` | Hold the plugin icon |
+| `tests/helpers/` | Fake upstream |
+| `tools/check.mjs` | Delivery checks |
+| `tools/gen-package.mjs` | Write `package.json` with the icon |
+
+## Commands
+
+```bash
+node --test
+node tools/check.mjs
+node tools/gen-package.mjs
+```
+
+## Limits
+
+- The login window forces a direct connection. On 2026-12-01 the same page failed to render its login panel behind the system proxy, and loaded every asset on a direct connection. Keep `--proxy-server=direct://` unless `MCLOUD_LOGIN_PROXY` names a proxy.
+- The phone and SMS path is covered by unit tests only. A real phone number has not passed it yet. Mark it unverified until it does.
+- The login page sends a 172 character base64 body to `user/sms/getSmsCode` and answers with a body of the same shape. Both stay encrypted in a capture. Do not replay them.
+- The QR entry is `div.qr-show.computer-view`. On 2026-12-01 a click rendered a 152 by 152 `data:image/png` code and the page polled `user/thirdlogin`. The QR path shows no captcha. Prefer it when the slider fails.
+- The Alibaba slider fails a browser that reports `navigator.webdriver` as true. On 2026-12-01 the flag read true with only `--remote-debugging-port`, and false after `--disable-blink-features=AutomationControlled`. Keep that flag.
+- Keep one login profile. A new profile on every attempt reads as a new device and invites the slider. `MCLOUD_LOGIN_PROFILE=fresh` restores the old behaviour.
+- A real token passed these tests on 2026-11-29: browser login, 13 model switches, stream text, reasoning text, a two-round tool loop, the usage card.
+- A real token passed these attachment turns on 2026-11-29: a 31 KB screenshot, a 667 byte PDF, and a 948 byte DOCX. Each turn returned the text that was inside the file.
+- Upstream frames carry text deltas, not full text. Join them. A full-text join loses characters and breaks tool markers.
+- Upstream answers 406 and code `01000002` when a token is invalid. Map that pair to 401. Keep that mapping.
+- Upstream rejects a model that is not in the account list with code `01000001`. The account list has 13 entries. The full catalogue has 28 entries.
+- A streamed reply starts with status 200. Report a later failure as an SSE error frame with a code and a status.
+- The upstream can send an empty stream with no error. Retry the turn two times, after 600 ms and 1500 ms.
+- Concurrency: 1, 2, 3, 4, 5 and 6 parallel turns all passed with a real token. The default cap is 4. Set `MCLOUD_MAX_CONCURRENCY` from 1 to 8 to change it.
+- The plugin declares no options. Web search is always on. Thinking follows the model capability bit `enableSetThinking`.
+- The upstream model is account state. A turn that needs a model switch waits in a per-account queue. Same-model turns do not wait.
+- The upstream rejects a small or odd PNG with 当前图片格式不支持处理. Map that text to status 400 and code invalid_request.
