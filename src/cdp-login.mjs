@@ -6,12 +6,13 @@ import {
   READ_PAGE_STATE_SCRIPT,
   allCredentialCandidates,
   credentialCandidatesFromPageProbe,
+  credentialFromRequestHeaders,
   loginPanelFromPageProbe,
   maskedPhoneInPageProbe,
   pageProbeSummary,
 } from "./page-probe.mjs"
 
-export { allCredentialCandidates, credentialCandidatesFromPageProbe, loginPanelFromPageProbe, maskedPhoneInPageProbe, pageProbeSummary }
+export { allCredentialCandidates, credentialCandidatesFromPageProbe, credentialFromRequestHeaders, loginPanelFromPageProbe, maskedPhoneInPageProbe, pageProbeSummary }
 
 const LOGIN_TRACE_ENABLED = () => process.env.MCLOUD_LOGIN_TRACE === "1"
 
@@ -475,12 +476,20 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
   const failedHosts = []
   const requestHosts = new Map()
   const recentRequests = []
+  let observedCredential = null
   let pageLevelClient = null
   const recordPageEvent = (message) => {
     if (message.method === "Network.requestWillBeSent") {
       const requestUrl = message.params.request?.url || ""
       requestHosts.set(message.params.requestId, hostOfUrl(requestUrl))
       if (recentRequests.length < 200) recentRequests.push({ url: requestUrl, method: message.params.request?.method || "" })
+      const headerCredential = credentialFromRequestHeaders(message.params.request?.headers)
+      if (headerCredential) observedCredential = headerCredential
+      return
+    }
+    if (message.method === "Network.requestWillBeSentExtraInfo") {
+      const extraCredential = credentialFromRequestHeaders(message.params.headers)
+      if (extraCredential) observedCredential = extraCredential
       return
     }
     if (message.method !== "Network.loadingFailed") return
@@ -599,6 +608,10 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
       return recentRequests.some((requestEntry) => /\/user\/sms\/getSmsCode|\/sms\/getSmsCode/.test(requestEntry.url))
     },
 
+    observedCredential() {
+      return observedCredential
+    },
+
     loginRequested() {
       return recentRequests.some((requestEntry) => /\/user\/login|\/sms\/checkSmsCode|\/user\/sms\/login|\/permission\/.*\/login/.test(requestEntry.url))
     },
@@ -620,6 +633,12 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
         progressRound += 1
         const pageState = await readPageState()
         const candidates = allCredentialCandidates(pageState)
+        if (observedCredential) {
+          const observedCandidate = { ...observedCredential, key: observedCredential.authorization, kind: "observed" }
+          const existingIndex = candidates.findIndex((candidateEntry) => candidateEntry.authorization === observedCandidate.authorization)
+          if (existingIndex >= 0) candidates.splice(existingIndex, 1)
+          candidates.unshift(observedCandidate)
+        }
         lastMaskedPhone = maskedPhoneInPageProbe(pageState) || lastMaskedPhone
         if (progressRound % 4 === 1) {
           traceLogin({
@@ -673,15 +692,18 @@ export async function startLoginWindow({ url = LOGIN_PAGE, env = process.env, pr
           return { ok: false, reason: `登录窗口被关闭了，登录没完成（最后一次校验结果：${lastFailureReason}）` }
         }
         if (Date.now() > deadline) {
-          if (acceptUnverified && lastDirectCandidate) {
+          if (acceptUnverified && (lastDirectCandidate || observedCredential)) {
+            const acceptedCredentialEntry = observedCredential
+              ? { ...observedCredential, key: observedCredential.authorization, kind: "observed" }
+              : lastDirectCandidate
             const acceptedCredential = {
               ok: true,
               unverified: true,
-              account: lastDirectCandidate.phone,
-              token: lastDirectCandidate.token,
+              account: acceptedCredentialEntry.phone,
+              token: acceptedCredentialEntry.token,
               reason: lastFailureReason,
             }
-            acceptedCredential[AUTHORIZATION_FIELD] = lastDirectCandidate.authorization
+            acceptedCredential[AUTHORIZATION_FIELD] = acceptedCredentialEntry.authorization
             closedCredentialClient()
             return acceptedCredential
           }

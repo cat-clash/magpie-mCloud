@@ -4,6 +4,7 @@ import test from "node:test"
 import {
   allCredentialCandidates,
   credentialCandidatesFromPageProbe,
+  credentialFromRequestHeaders,
   directCredentialsFromPageProbe,
   loginPanelFromPageProbe,
   maskedPhoneInPageProbe,
@@ -105,6 +106,27 @@ test("候选合并：直读凭据排在配对候选前面，且同一个 Basic �
   })
   assert.equal(mergedCandidates.length, 1, "同一个令牌只留一条")
   assert.equal(mergedCandidates[0].kind, "basic", "直读的优先")
+})
+
+test("从请求头直取凭据：站点自己的 Authorization 就是最权威的那条", () => {
+  const basicValue = `Basic ${Buffer.from(`mobile:${PHONE}:${"h".repeat(32)}`, "utf8").toString("base64")}`
+  const observed = credentialFromRequestHeaders({
+    "Content-Type": "application/json",
+    Authorization: basicValue,
+    "x-yun-api-version": "v1",
+  })
+  assert.ok(observed, "带 Authorization 的请求必须能取到相位")
+  assert.equal(observed.phone, PHONE)
+  assert.equal(observed.token, "h".repeat(32))
+  assert.equal(observed.authorization, basicValue)
+  assert.equal(credentialFromRequestHeaders({ "Content-Type": "application/json" }), null)
+  assert.equal(credentialFromRequestHeaders(null), null)
+})
+
+test("从请求头直取凭据：大小写不同的头名也认", () => {
+  const basicValue = `Basic ${Buffer.from(`pc:${PHONE}:${"i".repeat(32)}`, "utf8").toString("base64")}`
+  const observed = credentialFromRequestHeaders({ authorization: basicValue })
+  assert.equal(observed.phone, PHONE)
 })
 
 test("诊断摘要：能说清页面里到底存了什么", () => {

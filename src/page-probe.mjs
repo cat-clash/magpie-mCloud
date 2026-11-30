@@ -232,7 +232,7 @@ export function loginPanelFromPageProbe(rawProbe) {
   return panel && typeof panel === "object" ? panel : null
 }
 
-function credentialFromAuthorizationText(authorizationText) {
+export function credentialFromBasicText(authorizationText) {
   const basicMatch = BASIC_TOKEN_PATTERN.exec(String(authorizationText || ""))
   if (!basicMatch) return null
   const authorizationValue = `Basic ${basicMatch[0].replace(/^Basic\s+/i, "")}`
@@ -315,7 +315,7 @@ export function directCredentialsFromPageProbe(rawProbe) {
   }
 
   for (const foundText of foundTexts) {
-    addCredential(credentialFromAuthorizationText(foundText))
+    addCredential(credentialFromBasicText(foundText))
     if (!BASIC_TOKEN_PATTERN.test(foundText)) {
       addCredential(credentialFromBareBase64(foundText))
       for (const embeddedBase64 of foundText.match(/[A-Za-z0-9+/=]{40,300}/g) || []) {
@@ -337,6 +337,17 @@ export function allCredentialCandidates(rawProbe) {
   for (const directCredential of directCredentialsFromPageProbe(rawProbe)) addCandidate(directCredential)
   for (const pairedCandidate of credentialCandidatesFromPageProbe(rawProbe)) addCandidate(pairedCandidate)
   return candidates
+}
+
+export function credentialFromRequestHeaders(requestHeaders) {
+  if (!requestHeaders || typeof requestHeaders !== "object") return null
+  for (const [headerName, headerValue] of Object.entries(requestHeaders)) {
+    if (typeof headerValue !== "string") continue
+    if (!/authorization|auth|x-yun/i.test(headerName)) continue
+    const credential = credentialFromBasicText(headerValue)
+    if (credential) return credential
+  }
+  return null
 }
 
 export function pageProbeSummary(rawProbe) {

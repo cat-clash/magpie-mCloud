@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.2.4 — 2026-12-01
+
+- **直接读页面自己发请求时带的 `Authorization`**：登录成功后，站点每次调接口都会带 `Authorization: Basic …`。插件在 CDP 的 `Network.requestWillBeSent` 与 `requestWillBeSentExtraInfo` 里抓这条头，作为**首选凭据**。不再依赖「令牌存在 Vuex 还是 localStorage」「手机号是否打码」——只要页面在发请求，就能拿到服务端认可的那条值。
+- 观测到的凭据排在候选第 1 位，并且同一值不再重复校验。
+- 兜底逻辑同步扩到观测凭据：即使 `getUser` 两个版本都不认，也先把这条交给 magpie，由 models / usage 请求裁决。
+- 测试 134 → 136 条（新增请求头凭据两条）。
+
 ## 0.2.3 — 2026-12-01
 
 - **新增诊断开关 `MCLOUD_LOGIN_TRACE=1`**：登录过程中把页面真实状态写进 magpie 日志，每 4 轮一次摘要。摘要含：页面地址、Vuex 里非空的登录字段、localStorage 与 sessionStorage 的键名、是否读到现成 `Basic`、直读凭据种类、候选数量、打码手机号、登录面板状态、失败主机。没有这个开关时一条日志都不写。
